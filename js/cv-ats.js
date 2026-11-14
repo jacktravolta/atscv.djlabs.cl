@@ -1,4 +1,10 @@
     import { extract } from './extract/index.js';
+    import {
+      detectarElementosNoAts,
+      detectarFrasesSinLogro,
+      sugerirOrdenSecciones,
+      huellaCv,
+    } from './ats-lint.js';
 
     const STEP2_DELAY_MS = 880; // ~40% of the artificial timeline
 
@@ -27,6 +33,7 @@
       cvProgressWrap: document.getElementById('cv-progress-wrap'),
       cvProgress: document.getElementById('cv-progress'),
       cvProgressLabel: document.getElementById('cv-progress-label'),
+      cvLintZone: null,
       ofertaTabTexto: document.getElementById('oferta-tab-texto'),
       ofertaTabArchivo: document.getElementById('oferta-tab-archivo'),
       ofertaPanelTexto: document.getElementById('oferta-panel-texto'),
@@ -95,6 +102,12 @@
     function clearFieldError(target) {
       target.textContent = '';
       target.classList.add('hidden');
+    }
+
+    function renderCvLint(texto) {
+      if (!el.cvLintZone) return;
+      const resultado = detectarElementosNoAts(typeof texto === 'string' ? texto : '');
+      el.cvLintZone.innerHTML = advertenciasFormatoMarkup(resultado.advertencias);
     }
 
     /* ------------------------- tiny markdown renderer ----------------------- */
@@ -228,6 +241,7 @@
         state.cv = { file: null, text: '' };
         showFieldError(el.cvError, (error && error.message) || 'No pudimos leer este archivo. Puedes probar con otro formato, sin problema.');
       }
+      renderCvLint(state.cv.text);
       syncAnalyzeButton();
     }
 
@@ -239,6 +253,7 @@
       clearFieldError(el.cvError);
       if (el.cvProgressWrap) el.cvProgressWrap.classList.add('hidden');
       if (el.cvProgress) el.cvProgress.style.width = '0%';
+      renderCvLint('');
       syncAnalyzeButton();
     }
 
@@ -349,65 +364,21 @@
 
     /* ------------------------------- rendering ------------------------------ */
 
-    function gaugeMarkup(score) {
-      const safeScore = Math.max(0, Math.min(100, Number(score) || 0));
-      const circumference = 2 * Math.PI * 54;
-      const offset = circumference * (1 - safeScore / 100);
-      const colorClass = safeScore < 50 ? 'stroke-red-500' : (safeScore < 75 ? 'stroke-amber-500' : 'stroke-emerald-500');
-      return (
-        '<div class="relative mx-auto h-36 w-36">' +
-          '<svg viewBox="0 0 128 128" class="h-36 w-36 -rotate-90" role="img" aria-label="Match ' + safeScore + ' de 100">' +
-            '<circle cx="64" cy="64" r="54" fill="none" stroke-width="12" class="stroke-slate-200"></circle>' +
-            '<circle id="gauge-arc" cx="64" cy="64" r="54" fill="none" stroke-width="12" stroke-linecap="round" ' +
-              'class="' + colorClass + ' transition-all duration-1000 ease-out" ' +
-              'stroke-dasharray="' + circumference.toFixed(2) + '" stroke-dashoffset="' + circumference.toFixed(2) + '"></circle>' +
-          '</svg>' +
-          '<div class="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">' +
-            '<span id="gauge-number" class="text-4xl font-semibold text-slate-800">0</span>' +
-            '<span class="text-xs text-slate-600">de 100</span>' +
-          '</div>' +
-        '</div>' +
-        '<p class="mt-2 text-center text-sm font-medium text-slate-700">Match con la oferta</p>'
-      );
-    }
-
-    function animateGauge(score) {
-      const arc = document.getElementById('gauge-arc');
-      const number = document.getElementById('gauge-number');
-      if (!arc || !number) return;
-      const safeScore = Math.max(0, Math.min(100, Number(score) || 0));
-      const circumference = 2 * Math.PI * 54;
-      requestAnimationFrame(() => {
-        arc.setAttribute('stroke-dashoffset', String(circumference * (1 - safeScore / 100)));
-      });
-      const started = performance.now();
-      const duration = 900;
-      const tick = (now) => {
-        const progress = Math.min(1, (now - started) / duration);
-        number.textContent = String(Math.round(safeScore * progress));
-        if (progress < 1) requestAnimationFrame(tick);
-      };
-      requestAnimationFrame(tick);
-    }
-
     function keywordLists(data) {
       const keywords = (data.oferta && Array.isArray(data.oferta.keywords_ats)) ? data.oferta.keywords_ats : null;
       const missing = (data.brecha && Array.isArray(data.brecha.keywords_faltantes)) ? data.brecha.keywords_faltantes : null;
+      const present = (data.brecha && Array.isArray(data.brecha.keywords_presentes)) ? data.brecha.keywords_presentes : null;
       if (!keywords || !missing) return { present: null, missing: null };
       const missingSet = new Set(missing.map(normalize));
       return {
-        present: keywords.filter((keyword) => !missingSet.has(normalize(keyword))),
+        present: present || keywords.filter((keyword) => !missingSet.has(normalize(keyword))),
         missing: missing.slice(),
       };
     }
 
     /**
-     * The charts of the report.
-     *
-     * Every number here comes from the SAME analysis the text describes:
-     * the keyword lists, the strengths, the weaknesses and the suggested
-     * actions. Nothing is invented to fill the space — the charts simply
-     * show what the model found in a shape the eye reads faster.
+     * The report summary is plain text because an ATS can only read text.
+     * Every number comes from the same analysis the report describes.
      */
     function graficasMarkup(data, score) {
       const cobertura = coberturaKeywords(data);
@@ -420,9 +391,18 @@
       const acciones = (Array.isArray(brecha.que_cambiar_para_pasar) ? brecha.que_cambiar_para_pasar : []).length;
 
       return '<div class="grid gap-4 sm:grid-cols-2">' +
-        '<div class="rounded-xl border border-slate-200 bg-white p-4 text-center">' + gaugeMarkup(score) + '</div>' +
-        donutCoberturaMarkup(cobertura.porcentaje) +
-        barraKeywordsMarkup(presentes, faltantes) +
+        '<div class="rounded-xl border border-slate-200 bg-white p-4 text-center">' +
+          '<p class="text-4xl font-semibold text-slate-800">' + score + ' de 100</p>' +
+          '<p class="mt-2 text-sm font-medium text-slate-700">Match con la oferta</p>' +
+        '</div>' +
+        '<div class="rounded-xl border border-slate-200 bg-white p-4">' +
+          '<p class="text-sm font-semibold text-slate-700">Cobertura de palabras clave: ' + cobertura.porcentaje + '%</p>' +
+          '<p class="mt-1 text-xs text-slate-600">' + presentes + ' coinciden, ' + faltantes + ' te faltan</p>' +
+          '<div class="mt-3 space-y-1 text-sm text-slate-700">' +
+            '<p>' + presentes + ' ya las tienes</p>' +
+            '<p>' + faltantes + ' te faltan</p>' +
+          '</div>' +
+        '</div>' +
         indicadoresMarkup(fortalezas, debilidades, acciones) +
       '</div>';
     }
@@ -443,46 +423,6 @@
       };
     }
 
-    function donutCoberturaMarkup(porcentaje) {
-      const radio = 34;
-      const circunferencia = 2 * Math.PI * radio;
-      const offset = circunferencia * (1 - porcentaje / 100);
-      const color = porcentaje >= 70 ? 'stroke-emerald-500' : (porcentaje >= 40 ? 'stroke-amber-500' : 'stroke-rose-500');
-
-      return '<div class="rounded-xl border border-slate-200 bg-white p-4 text-center">' +
-        '<p class="text-xs font-semibold text-slate-700">Cobertura de palabras clave</p>' +
-        '<div class="relative mx-auto mt-2 h-28 w-28">' +
-          '<svg viewBox="0 0 80 80" class="h-28 w-28 -rotate-90" role="img" aria-label="Cobertura ' + porcentaje + ' por ciento">' +
-            '<circle cx="40" cy="40" r="' + radio + '" fill="none" stroke-width="10" class="stroke-slate-200"></circle>' +
-            '<circle id="donut-arc" cx="40" cy="40" r="' + radio + '" fill="none" stroke-width="10" stroke-linecap="round" ' +
-              'class="' + color + ' transition-all duration-1000 ease-out" ' +
-              'stroke-dasharray="' + circunferencia.toFixed(2) + '" stroke-dashoffset="' + circunferencia.toFixed(2) + '"></circle>' +
-          '</svg>' +
-          '<div class="pointer-events-none absolute inset-0 flex items-center justify-center">' +
-            '<span id="donut-number" class="text-2xl font-semibold text-slate-800">0%</span>' +
-          '</div>' +
-        '</div>' +
-        '<p class="mt-2 text-xs text-slate-600">de las palabras clave de la oferta</p>' +
-      '</div>';
-    }
-
-    function barraKeywordsMarkup(presentes, faltantes) {
-      const total = presentes + faltantes;
-      const porcentaje = total > 0 ? Math.round((presentes / total) * 100) : 0;
-
-      return '<div class="rounded-xl border border-slate-200 bg-white p-4">' +
-        '<p class="text-xs font-semibold text-slate-700">Reparto de palabras clave</p>' +
-        '<div class="mt-3 flex h-3 w-full overflow-hidden rounded-full bg-slate-100">' +
-          '<div class="h-full bg-emerald-500 transition-all duration-700" style="width:' + porcentaje + '%"></div>' +
-          '<div class="h-full bg-rose-400 transition-all duration-700" style="width:' + (100 - porcentaje) + '%"></div>' +
-        '</div>' +
-        '<div class="mt-3 flex items-center justify-between gap-2 text-xs text-slate-600">' +
-          '<span><span class="mr-1 inline-block h-2 w-2 rounded-full bg-emerald-500"></span>' + presentes + ' ya las tienes</span>' +
-          '<span><span class="mr-1 inline-block h-2 w-2 rounded-full bg-rose-400"></span>' + faltantes + ' te faltan</span>' +
-        '</div>' +
-      '</div>';
-    }
-
     function indicadoresMarkup(fortalezas, debilidades, acciones) {
       const stat = (valor, etiqueta, clases) =>
         '<div class="rounded-lg bg-slate-50 px-2 py-3 text-center">' +
@@ -498,32 +438,6 @@
           stat(acciones, 'Acciones posibles', 'text-blue-600') +
         '</div>' +
       '</div>';
-    }
-
-    /**
-     * The donut fills itself, the same way the gauge does.
-     */
-    function animateDonut(porcentaje) {
-      const arc = document.getElementById('donut-arc');
-      const number = document.getElementById('donut-number');
-      if (!arc || !number) return;
-
-      const radio = 34;
-      const circunferencia = 2 * Math.PI * radio;
-      const safe = Math.max(0, Math.min(100, Number(porcentaje) || 0));
-
-      requestAnimationFrame(() => {
-        arc.setAttribute('stroke-dashoffset', String(circunferencia * (1 - safe / 100)));
-      });
-
-      const started = performance.now();
-      const duration = 900;
-      const tick = (now) => {
-        const progress = Math.min(1, (now - started) / duration);
-        number.textContent = Math.round(safe * progress) + '%';
-        if (progress < 1) requestAnimationFrame(tick);
-      };
-      requestAnimationFrame(tick);
     }
 
     /**
@@ -544,6 +458,102 @@
       return '<ul class="flex flex-wrap gap-2">' + items.map((item) =>
         '<li class="rounded-full border ' + toneClass + ' px-2.5 py-1 text-sm">' + escapeHtml(item) + '</li>'
       ).join('') + '</ul>';
+    }
+
+    function advertenciasFormatoMarkup(advertencias) {
+      const lista = (Array.isArray(advertencias) ? advertencias : [])
+        .filter((advertencia) => advertencia && advertencia.titulo && advertencia.detalle);
+
+      if (lista.length === 0) return '';
+
+      return '<div class="rounded-lg border border-amber-300 bg-amber-50 p-4">' +
+        '<h3 class="text-sm font-semibold text-amber-800">Revisión de formato para ATS</h3>' +
+        '<ul class="mt-2 list-disc space-y-2 pl-5">' +
+          lista.map((advertencia) =>
+            '<li>' +
+              '<p class="text-sm font-semibold text-amber-800">' + escapeHtml(advertencia.titulo) + '</p>' +
+              '<p class="mt-1 text-xs text-amber-800">' + escapeHtml(advertencia.detalle) + '</p>' +
+            '</li>'
+          ).join('') +
+        '</ul>' +
+      '</div>';
+    }
+
+    function logrosSinLogroMarkup(frases) {
+      const lista = (Array.isArray(frases) ? frases : [])
+        .filter((item) => item && item.frase && item.sugerencia);
+
+      if (lista.length === 0) return '';
+
+      return '<div class="rounded-lg border border-sky-200 bg-sky-50 p-4">' +
+        '<h4 class="text-sm font-semibold text-sky-700">Logros por precisar</h4>' +
+        '<p class="mt-1 text-xs text-slate-600">Agrega una cifra real cuando la tengas. Los marcadores como [X%] o [N personas] están para que los reemplaces; no hace falta inventar información.</p>' +
+        '<ul class="mt-3 space-y-3">' +
+          lista.map((item) =>
+            '<li class="border-t border-slate-200 pt-3">' +
+              '<p class="text-sm font-medium text-slate-800">Frase actual: “' + escapeHtml(item.frase) + '”</p>' +
+              '<p class="mt-1 text-sm text-slate-700">Sugerencia: ' + escapeHtml(item.sugerencia) + '</p>' +
+              '<div class="mt-2" data-cv-ats-copy-group>' +
+                '<button type="button" data-cv-ats-copy-logro class="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700">Copiar sugerencia</button>' +
+                '<span class="mt-1 block text-xs text-slate-600" data-cv-ats-copy-status aria-live="polite"></span>' +
+              '</div>' +
+            '</li>'
+          ).join('') +
+        '</ul>' +
+      '</div>';
+    }
+
+    function mostrarEstadoCopia(boton, mensaje) {
+      const grupo = boton.closest('[data-cv-ats-copy-group]');
+      const estado = grupo ? grupo.querySelector('[data-cv-ats-copy-status]') : null;
+      if (estado) estado.textContent = mensaje;
+    }
+
+    async function copiarTexto(texto, boton) {
+      try {
+        if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+          throw new Error('Clipboard unavailable');
+        }
+        await navigator.clipboard.writeText(String(texto || ''));
+        mostrarEstadoCopia(boton, 'Copiado.');
+      } catch (error) {
+        mostrarEstadoCopia(boton, 'Copiá el texto manualmente');
+      }
+    }
+
+    function registrarUsoCv(cvTexto, ofertaTexto) {
+      const textoCv = String(cvTexto || '');
+      const textoOferta = String(ofertaTexto || '');
+      if (!textoCv.trim() || !textoOferta.trim()) return false;
+
+      const huella = huellaCv(textoCv);
+      const huellaOferta = huellaCv(textoOferta);
+
+      try {
+        const clave = 'atscv:uso-cv:' + huella;
+        const guardado = window.localStorage.getItem(clave);
+        let ofertas = [];
+
+        if (guardado) {
+          const registro = JSON.parse(guardado);
+          if (registro && Array.isArray(registro.ofertas)) {
+            ofertas = registro.ofertas.filter((item) => typeof item === 'string' && item);
+          }
+        }
+
+        const reutilizado = ofertas.some((item) => item !== huellaOferta);
+        if (!ofertas.includes(huellaOferta)) ofertas.push(huellaOferta);
+        window.localStorage.setItem(clave, JSON.stringify({ ofertas: ofertas }));
+        return reutilizado;
+      } catch (error) {
+        return false;
+      }
+    }
+
+    function avisoReutilizacionMarkup() {
+      return '<div class="rounded-lg border border-amber-200 bg-amber-50 p-4" role="status">' +
+        '<p class="text-sm text-amber-800">Este CV ya lo usaste en otra postulación. Adaptarlo a esta oferta suele mejorar el resultado: el filtro busca las palabras de ESTA oferta.</p>' +
+      '</div>';
     }
 
     function paywallMarkup(message) {
@@ -567,9 +577,50 @@
      * document type changes the PROMPT the model receives (cover the gaps /
      * enhance the experiences); the template changes the layout.
      */
-    function catalogoMarkup(tipos, plantillas) {
+    const NOMBRES_PLANTILLA_ATS = {
+      harvard: 'Harvard',
+      simple: 'Simple',
+      habilidades: 'Por habilidades',
+      ejecutivo: 'Ejecutivo',
+      compacto: 'Compacto',
+    };
+
+    function recomendacionPlantilla(data, keywords) {
+      const keywordsOferta = data.oferta && Array.isArray(data.oferta.keywords_ats)
+        ? data.oferta.keywords_ats
+        : [];
+      const keywordsPresentes = data.brecha && Array.isArray(data.brecha.keywords_presentes)
+        ? data.brecha.keywords_presentes
+        : (keywords && Array.isArray(keywords.present) ? keywords.present : []);
+      const recomendacion = sugerirOrdenSecciones({
+        keywordsOferta: keywordsOferta,
+        keywordsPresentes: keywordsPresentes,
+      });
+      const delCatalogo = (Array.isArray(data.plantillas) ? data.plantillas : [])
+        .find((item) => item && item.id === recomendacion.plantilla);
+
+      return Object.assign({}, recomendacion, {
+        nombre: delCatalogo
+          ? (delCatalogo.nombre || delCatalogo.id)
+          : (NOMBRES_PLANTILLA_ATS[recomendacion.plantilla] || recomendacion.plantilla),
+      });
+    }
+
+    function recomendacionPlantillaMarkup(recomendacion) {
+      if (!recomendacion) return '';
+
+      return '<div class="mt-5 rounded-lg border border-slate-200 bg-slate-50 p-4">' +
+        '<p class="text-sm text-slate-700">Para esta oferta conviene la plantilla “' + escapeHtml(recomendacion.nombre) + '”: ' + escapeHtml(recomendacion.motivo) + '</p>' +
+      '</div>';
+    }
+
+    function catalogoMarkup(tipos, plantillas, plantillaSeleccionada) {
       const listaTipos = (Array.isArray(tipos) ? tipos : []).filter((item) => item && item.id);
       const listaPlantillas = (Array.isArray(plantillas) ? plantillas : []).filter((item) => item && item.id);
+      const seleccionValida = listaPlantillas.some((item) => item.id === plantillaSeleccionada);
+      const idSeleccionado = seleccionValida
+        ? plantillaSeleccionada
+        : (plantillaSeleccionada ? '' : (listaPlantillas[0] && listaPlantillas[0].id));
 
       if (listaTipos.length === 0 && listaPlantillas.length === 0) return '';
 
@@ -593,10 +644,10 @@
         '<fieldset class="mt-5">' +
           '<legend class="text-sm font-semibold text-slate-800">Plantilla</legend>' +
           '<div class="mt-2 grid gap-2 sm:grid-cols-2">' +
-            listaPlantillas.map((plantilla, index) =>
+            listaPlantillas.map((plantilla) =>
               '<div class="flex items-start gap-3 rounded-xl border border-slate-200 bg-white p-3">' +
                 '<label class="flex flex-1 cursor-pointer items-start gap-3">' +
-                  '<input type="radio" name="cv-ats-plantilla" value="' + escapeHtml(plantilla.id) + '" class="mt-1"' + (index === 0 ? ' checked' : '') + '>' +
+                  '<input type="radio" name="cv-ats-plantilla" value="' + escapeHtml(plantilla.id) + '" class="mt-1"' + (plantilla.id === idSeleccionado ? ' checked' : '') + '>' +
                   '<span>' +
                     '<span class="block text-sm font-semibold text-slate-800">' + escapeHtml(plantilla.nombre || plantilla.id) + '</span>' +
                     '<span class="mt-1 block text-xs text-slate-600">' + escapeHtml(plantilla.descripcion || '') + '</span>' +
@@ -836,6 +887,10 @@
       nota.className = 'mt-2 text-xs text-slate-600';
       nota.textContent = 'Se usará lo último que hayas agregado.';
 
+      const lintZone = document.createElement('div');
+      lintZone.id = 'cv-lint-zone';
+      lintZone.className = 'mt-3';
+
       // The link block: the same component the offer uses, in the same
       // place (right under the heading, above the tabs).
       const bloqueUrl = crearBloqueUrl(async (data, mostrarEstado) => {
@@ -865,6 +920,7 @@
       el.cvTabArchivo = pestanas.querySelector('#cv-tab-archivo');
       el.cvPanelTexto = panelTexto;
       el.cvPanelArchivo = panelArchivo;
+      el.cvLintZone = lintZone;
 
       el.cvTabTexto.addEventListener('click', () => setCvTab('texto'));
       el.cvTabArchivo.addEventListener('click', () => setCvTab('archivo'));
@@ -880,16 +936,19 @@
           if (el.cvInput) el.cvInput.value = '';
         }
 
+        renderCvLint(state.cv.text);
         syncAnalyzeButton();
       });
 
-      // The order of the card: link block, tabs, text, file and note.
-      // Exactly the offer's order.
+      // The shared controls keep the offer card's order. The CV-only ATS
+      // feedback follows the source note, where it is visible without
+      // interrupting the upload flow.
       tarjeta.appendChild(bloqueUrl);
       tarjeta.appendChild(pestanas);
       tarjeta.appendChild(panelTexto);
       tarjeta.appendChild(panelArchivo);
       tarjeta.appendChild(nota);
+      tarjeta.appendChild(lintZone);
 
       setCvTab('texto');
     }
@@ -1287,20 +1346,36 @@
       }
     }
 
-    function renderMatchReport(data) {
+    function renderMatchReport(data, cvTexto, cvReusedForOffer) {
       const score = Math.max(0, Math.min(100, Math.round(Number(data.match_score) || 0)));
       const keywords = keywordLists(data);
       const markdown = (data.brecha && data.brecha.informe_markdown) || data.informe_texto || '';
       const credits = Number(data.creditos_restantes);
       const noCredits = Number.isFinite(credits) && credits <= 0;
+      const textoCv = typeof cvTexto === 'string' ? cvTexto : (state.cv.text || '');
+      const formato = detectarElementosNoAts(textoCv);
+      const frasesDetectadas = detectarFrasesSinLogro(textoCv);
+      const frasesSinLogro = (Array.isArray(frasesDetectadas) ? frasesDetectadas : [])
+        .filter((item) => item && item.frase && item.sugerencia);
+      const recomendacion = recomendacionPlantilla(data, keywords);
 
-      const keywordsBlock = (keywords.present || keywords.missing)
+      const keywordsBlock = ((keywords.present && keywords.present.length) || (keywords.missing && keywords.missing.length))
         ? '<div class="mt-5 grid gap-4 sm:grid-cols-2">' +
-            (keywords.present
+            (keywords.present && keywords.present.length
               ? '<div class="rounded-lg border border-emerald-200 bg-emerald-50/60 p-4"><h4 class="mb-2 text-sm font-semibold text-emerald-700">Palabras clave que ya tienes</h4>' + pillList(keywords.present, 'present') + '</div>'
               : '') +
-            (keywords.missing
-              ? '<div class="rounded-lg border border-rose-200 bg-rose-50/60 p-4"><h4 class="mb-2 text-sm font-semibold text-rose-700">Palabras clave que faltan</h4>' + pillList(keywords.missing, 'missing') + '</div>'
+            (keywords.missing && keywords.missing.length
+              ? '<div class="rounded-lg border border-rose-200 bg-rose-50 p-4">' +
+                  '<h4 class="mb-2 text-sm font-semibold text-rose-700">Palabras clave que faltan</h4>' +
+                  '<p class="text-xs text-slate-600">Copia estas palabras tal como aparecen en el aviso: el filtro las busca exactas.</p>' +
+                  '<ul class="mt-3 list-disc space-y-1 pl-5">' +
+                    keywords.missing.map((keyword) => '<li class="text-sm text-slate-700">' + escapeHtml(keyword) + '</li>').join('') +
+                  '</ul>' +
+                  '<div class="mt-3" data-cv-ats-copy-group>' +
+                    '<button type="button" id="cv-ats-copy-missing" class="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700">Copiar palabras faltantes</button>' +
+                    '<span class="mt-1 block text-xs text-slate-600" data-cv-ats-copy-status aria-live="polite"></span>' +
+                  '</div>' +
+                '</div>'
               : '') +
           '</div>'
         : '';
@@ -1309,7 +1384,7 @@
         ? paywallMarkup('')
         : '<div class="mt-6 rounded-xl border border-slate-200 bg-slate-50 p-5">' +
             '<p class="text-sm text-slate-600">Si esta oferta es la que quieres, puedo reescribir tu CV resaltando lo que sí encaja.</p>' +
-            catalogoMarkup(data.tipos, data.plantillas) +
+            catalogoMarkup(data.tipos, data.plantillas, recomendacion.plantilla) +
             '<button type="button" id="btn-generar" class="mt-5 w-full rounded-lg bg-blue-600 px-6 py-4 text-base font-semibold text-white hover:bg-blue-700">Generar CV Adaptado a esta oferta [3 créditos]</button>' +
             (Number.isFinite(credits) ? '<p class="mt-2 text-xs text-slate-600">Te quedan ' + credits + ' crédito' + (credits === 1 ? '' : 's') + '.</p>' : '') +
           '</div>';
@@ -1317,23 +1392,38 @@
       el.resultados.innerHTML =
         '<div class="grid gap-4 lg:grid-cols-2">' +
           '<div class="rounded-xl border border-slate-200 bg-white p-6 shadow-sm space-y-5">' +
+            (cvReusedForOffer ? avisoReutilizacionMarkup() : '') +
             graficasMarkup(data, score) +
             keywordsBlock +
+            advertenciasFormatoMarkup(formato.advertencias) +
+            logrosSinLogroMarkup(frasesSinLogro) +
           '</div>' +
           '<div class="rounded-xl border border-slate-200 bg-white p-6 shadow-sm">' +
             '<h2 class="font-display text-xl">Tu informe</h2>' +
             '<div class="mt-3 text-sm text-slate-700">' + renderMarkdown(markdown) + '</div>' +
+            recomendacionPlantillaMarkup(recomendacion) +
             cta +
           '</div>' +
         '</div>';
-      animateGauge(score);
-      animateDonut(coberturaKeywords(data).porcentaje);
       track('cv_ats_match_score', { score: score });
 
       // The report is the answer: the attachments fold away to give it the
       // room, and the person lands right on the result.
       setInputsCollapsed(true);
       el.resultados.scrollIntoView({ behavior: 'smooth', block: 'start' });
+
+      const copyMissingButton = document.getElementById('cv-ats-copy-missing');
+      if (copyMissingButton) {
+        copyMissingButton.addEventListener('click', () => {
+          copiarTexto((keywords.missing || []).join('\n'), copyMissingButton);
+        });
+      }
+
+      const copyLogroButtons = el.resultados.querySelectorAll('[data-cv-ats-copy-logro]');
+      copyLogroButtons.forEach((boton, index) => {
+        const item = frasesSinLogro[index];
+        if (item) boton.addEventListener('click', () => copiarTexto(item.sugerencia, boton));
+      });
 
       const generateButton = document.getElementById('btn-generar');
       if (generateButton) generateButton.addEventListener('click', runGeneration);
@@ -1414,21 +1504,24 @@
       if (state.busy) return;
       state.busy = true;
       state.match = null;
+      const cvTexto = state.cv.text;
+      const textoOferta = ofertaTexto();
       const stepTimer = setTimeout(() => markStep(2), STEP2_DELAY_MS);
 
       renderLoading();
       try {
         const data = await postJson('/v1/cv-ats/match', {
-          cv_texto: state.cv.text,
-          oferta_texto: ofertaTexto(),
+          cv_texto: cvTexto,
+          oferta_texto: textoOferta,
           idempotency_key: uuid(),
         });
         clearTimeout(stepTimer);
         markStep(2);
         markStep(3);
         state.match = data;
+        const cvReusedForOffer = registrarUsoCv(cvTexto, textoOferta);
         avisarCreditos(data.creditos_restantes);
-        setTimeout(() => renderMatchReport(data), 250);
+        setTimeout(() => renderMatchReport(data, cvTexto, cvReusedForOffer), 250);
         // The offer just compared belongs in the history right away: whoever
         // compares it must not have to refresh the page to see it.
         document.dispatchEvent(new CustomEvent('atscv:historial-refrescar'));
