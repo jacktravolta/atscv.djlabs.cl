@@ -406,8 +406,8 @@ function defaultMessageFor(status) {
  * Mount the chat widget inside a container element.
  *
  * @param {HTMLElement} container
- * @param {{ title?: string, placeholder?: string, welcomeMessage?: string, conversationId?: string|null, apiBase?: string, extraBody?: object, showPromptDebug?: boolean, onBalanceChange?: (balance: number) => void, onError?: (info: { status: number, code: string, message: string }) => void, getUser?: () => ({ name?: string, id?: string, email?: string, avatar?: string|null }|null) }} options
- * @returns {{ conversationId: string|null, setConversationId: (id: string|null) => void, addMessage: (role: string, text: string, meta?: { sourceIds?: string[] }, opts?: { instant?: boolean }) => HTMLElement, attachmentHost: HTMLElement, sendQuestion: (question: string) => Promise<void>, destroy: () => void }}
+ * @param {{ title?: string, placeholder?: string, welcomeMessage?: string, conversationId?: string|null, apiBase?: string, extraBody?: object, showPromptDebug?: boolean, onBalanceChange?: (balance: number) => void, onError?: (info: { status: number, code: string, message: string }) => void, onConversationChange?: (conversationId: string|null) => void, getUser?: () => ({ name?: string, id?: string, email?: string, avatar?: string|null }|null) }} options
+ * @returns {{ conversationId: string|null, setConversationId: (id: string|null) => void, addMessage: (role: string, text: string, meta?: { sourceIds?: string[] }, opts?: { instant?: boolean }) => HTMLElement, attachmentHost: HTMLElement, sendQuestion: (question: string) => Promise<void>, loadConversation: (id: string) => Promise<void>, newConversation: () => void, destroy: () => void }}
  */
 export function mountChat(container, options = {}) {
   if (!container) {
@@ -443,6 +443,11 @@ export function mountChat(container, options = {}) {
       if (id) { sessionStorage.setItem(CONV_STORAGE_KEY, id); }
       else { sessionStorage.removeItem(CONV_STORAGE_KEY); }
     } catch (_) { /* no crítico */ }
+    try {
+      if (typeof options.onConversationChange === 'function') {
+        options.onConversationChange(id || null);
+      }
+    } catch (_) { /* no crítico */ }
   }
 
   const state = {
@@ -452,6 +457,7 @@ export function mountChat(container, options = {}) {
     bubbleMinSentences: 3,
     botAvatar: null,
     ttsVoice: '',
+    ttsAuto: !!options.ttsAuto,
     balance: null,
   };
 
@@ -1447,11 +1453,12 @@ export function mountChat(container, options = {}) {
       list.scrollTop = list.scrollHeight;
     }
 
-    // Sin acciones (burbuja corta): nada que atar.
-    if (!showActions) return row;
+    // Sin acciones (burbuja corta): se omiten editar/eliminar, pero el botón
+    // de Escuchar se ata igual (siempre disponible, sin umbral de frases: el
+    // corte por longitud nunca puede dejar un botón visible y muerto).
 
     // — Editar: bot abre el modal del editor (descarga TXT/DOCX/PDF 1 crédito); user edita inline —
-    editBtn.addEventListener('click', (e) => {
+    if (editBtn) editBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       if (role === 'assistant' || role === 'bot') {
         // chat-editor.js es un script clásico (IIFE -> window.ChatEditor):
@@ -1538,7 +1545,7 @@ export function mountChat(container, options = {}) {
 
     // — Eliminar: SIEMPRE pide confirmación por modal (rojo, no recuperable,
     // link a privacidad). Sin modal no se borra nada. —
-    deleteBtn.addEventListener('click', (e) => {
+    if (deleteBtn) deleteBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       confirmDangerModal({
         title: '¿Eliminar este mensaje?',
@@ -2305,6 +2312,40 @@ export function mountChat(container, options = {}) {
         sourceIds: ragSourceIds,
         informeHtml: typeof data.informe_html === 'string' ? data.informe_html : '',
       });
+      // Auto-lectura de voz cuando el switch de voz está activado (control de pago por locución).
+      // La locución es una operación pagada: se cobra antes de leer, con la
+      // misma lógica del botón manual "Escuchar". El flujo no bloquea el chat:
+      // se dispara en segundo plano y cualquier error se muestra sin culpar.
+      if (state.ttsAuto && window.speechSynthesis) {
+        const textoLocucion = String(data.answer ?? '');
+        (async () => {
+          try {
+            const charged = await ttsCharge(
+              textoLocucion,
+              'tts_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8)
+            );
+            if (charged && charged.success) {
+              if (typeof charged.new_balance === 'number') {
+                state.balance = charged.new_balance;
+                balanceBadge.textContent = `Saldo restante: ${charged.new_balance} crédito${charged.new_balance === 1 ? '' : 's'}`;
+                balanceBadge.classList.remove('hidden');
+                if (typeof options.onBalanceChange === 'function') options.onBalanceChange(charged.new_balance);
+              }
+              speakText(textoLocucion);
+            } else {
+              // Cobro no autorizado (p.ej. 402): no se lee y se re-habilita
+              // para que el usuario pueda reintentar tras recargar.
+              hideStopButton();
+              enableTtsButtons();
+              showErrorOverlay((charged && charged.error) || 'No se pudo autorizar la locución.');
+            }
+          } catch (err) {
+            hideStopButton();
+            enableTtsButtons();
+            showErrorOverlay('Error al autorizar: ' + ((err && err.message) || 'la locución no pudo procesarse.'));
+          }
+        })();
+      }
       renderSources(data.sources);
       renderMonitoring(data.monitoring);
 
@@ -2406,6 +2447,60 @@ export function mountChat(container, options = {}) {
     }
   }
 
+  /** Elimina todos los mensajes renderizados y resetea el estado del chat. */
+  function clearChat() {
+    list.replaceChildren();
+    state.conversationId = null;
+    storeConversationId(null);
+  }
+
+  /**
+   * Carga los mensajes de una conversación existente y los pinta en el chat.
+   * @param {string} id
+   */
+  async function loadConversation(id) {
+    if (!id) return;
+    clearChat();
+    state.conversationId = id;
+    storeConversationId(id);
+    try {
+      // El endpoint resuelve el heart por query param (HeartResolver usa
+      // $request->query('heart')): sin él busca en el heart 'default' y el
+      // historial de atscv no carga.
+      const heart = options.extraBody && options.extraBody.heart ? options.extraBody.heart : '';
+      const qs = heart ? `?heart=${encodeURIComponent(heart)}` : '';
+      const res = await fetch(apiUrl(`/conversations/${encodeURIComponent(id)}/messages${qs}`), {
+        headers: authHeaders(),
+        credentials: 'include',
+      });
+      if (!res.ok) {
+        addMessage('assistant', 'No se pudo cargar el historial de esta conversación.', undefined, { instant: true });
+        return;
+      }
+      const data = await res.json();
+      const messages = data && data.data && Array.isArray(data.data.messages) ? data.data.messages : [];
+      for (const m of messages) {
+        addMessage(m.role, m.content, undefined, { instant: true });
+      }
+      if (messages.length > 0 && nearBottom()) {
+        list.scrollTop = list.scrollHeight;
+      }
+    } catch (err) {
+      console.error('[ChatWidget] loadConversation failed:', err);
+      addMessage('assistant', 'No se pudo cargar el historial de esta conversación.', undefined, { instant: true });
+    }
+  }
+
+  /** Limpia el chat y empieza una conversación nueva (sin conversationId). */
+  function newConversation() {
+    clearChat();
+    addMessage(
+      'assistant',
+      options.welcomeMessage
+        || 'Hola, soy tu asistente. Pregúntame lo que necesites: respondo con base en la información disponible y te aviso cuando algo falte.'
+    );
+  }
+
   return {
     get conversationId() {
       return state.conversationId;
@@ -2419,6 +2514,16 @@ export function mountChat(container, options = {}) {
     addMessage: (role, text, meta, opts) => addMessage(role, text, meta, opts),
     attachmentHost,
     sendQuestion,
+    loadConversation,
+    newConversation,
+    // Auto-lectura de voz: el host (switch de la UI) puede activarla o
+    // desactivarla en runtime, sin volver a montar el widget.
+    setTtsAuto(on) {
+      state.ttsAuto = !!on;
+    },
+    get ttsAuto() {
+      return state.ttsAuto;
+    },
     destroy() {
       container.replaceChildren();
     },

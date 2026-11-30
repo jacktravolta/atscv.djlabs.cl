@@ -692,6 +692,8 @@
     // siguientes turnos del usuario la continúen con el informe como
     // historia del cerebro.
     let chatWidgetPromise = null;
+    let chatWidget = null;
+    let vozHabilitada = false; // switch de lectura de voz (control de pago por locución)
 
     function ensureChatPanel() {
       if (!chatWidgetPromise) {
@@ -717,8 +719,18 @@
               if (info && info.code === 'EMAIL_REVERIFY_REQUIRED') {
                 showVerifyBox(info.message);
               }
-            }
+            },
+            // Notifica cuando el widget cambia de conversación (setConversationId / loadConversation)
+            onConversationChange: (conversationId) => {
+              marcaConversacionActiva(conversationId);
+            },
           }))
+          .then((w) => {
+            chatWidget = w;
+            // Aplica el estado actual del switch de voz al widget recién montado.
+            if (w && typeof w.setTtsAuto === 'function') w.setTtsAuto(vozHabilitada);
+            return w;
+          })
           .catch((e) => {
             console.error('chat mount failed:', e);
             chatWidgetPromise = null; // permite reintentar en la próxima entrega
@@ -727,6 +739,173 @@
       }
       return chatWidgetPromise;
     }
+
+    // ---- Multi-chat: lista de conversaciones y cambio de hilo ----
+
+    function chatAuthHeaders() {
+      const token = localStorage.getItem('jwt') || '';
+      const headers = { 'Content-Type': 'application/json' };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      return headers;
+    }
+
+    function $chat(id) { return document.getElementById(id); }
+
+    function listaConversacionesVacia() {
+      const v = $chat('chat-conversaciones-vacio');
+      const items = $chat('chat-conversaciones-items');
+      if (v && items) v.hidden = items.children.length > 0;
+    }
+
+    function renderConversacionItem(conv) {
+      const li = document.createElement('li');
+      li.className =
+        'flex items-center gap-2 rounded-lg border px-3 py-2 text-sm transition ' +
+        'border-slate-200 bg-slate-50 text-slate-700 hover:border-blue-300 hover:bg-blue-50 cursor-pointer group';
+      li.setAttribute('role', 'button');
+      li.setAttribute('tabindex', '0');
+      li.dataset.id = conv.id;
+
+      const badge = document.createElement('span');
+      badge.className = 'shrink-0 rounded-full bg-slate-200 px-1.5 py-0.5 text-[10px] font-medium text-slate-600';
+      badge.textContent = conv.message_count || 0;
+
+      const body = document.createElement('div');
+      body.className = 'min-w-0 flex-1';
+
+      const title = document.createElement('div');
+      title.className = 'truncate text-sm font-medium text-slate-800 group-hover:text-brand-700';
+      title.textContent = conv.title || '(sin título)';
+
+      const fecha = document.createElement('div');
+      fecha.className = 'truncate text-[10px] text-slate-400';
+      const f = conv.last_activity_at || conv.created_at;
+      fecha.textContent = f ? new Date(f).toLocaleString('es-CL', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
+
+      body.append(title, fecha);
+      li.append(body, badge);
+
+      li.addEventListener('click', () => {
+        if (!chatWidget) return;
+        marcaConversacionActiva(conv.id);
+        chatWidget.loadConversation(conv.id);
+      });
+      li.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          li.click();
+        }
+      });
+
+      return li;
+    }
+
+    function marcaConversacionActiva(id) {
+      $chat('chat-conversaciones-items').querySelectorAll('li').forEach((li) => {
+        const activo = li.dataset.id === id;
+        if (activo) {
+          li.classList.remove('bg-slate-50', 'border-slate-200');
+          li.classList.add('bg-brand-50', 'border-brand-200');
+        } else {
+          li.classList.remove('bg-brand-50', 'border-brand-200');
+          li.classList.add('bg-slate-50', 'border-slate-200');
+        }
+      });
+    }
+
+    async function loadConversaciones() {
+      if (!state.user) return; // sin sesión, no hay conversaciones
+      try {
+        // El endpoint resuelve el heart por query param (HeartResolver usa
+        // $request->query('heart')): sin él devuelve las conversaciones del
+        // heart 'default' y la lista sale vacía en atscv.
+        const res = await fetch('/conversations?limit=20&heart=' + encodeURIComponent('atscv'), {
+          headers: chatAuthHeaders(),
+          credentials: 'include',
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        const lista = data && data.data && Array.isArray(data.data.conversations) ? data.data.conversations : [];
+        const ul = $chat('chat-conversaciones-items');
+        ul.innerHTML = '';
+        for (const conv of lista) {
+          ul.appendChild(renderConversacionItem(conv));
+        }
+        listaConversacionesVacia();
+
+        // Si hay una conversación activa guardada, marcarla
+        const activa = chatWidget ? chatWidget.conversationId : null;
+        if (activa) marcaConversacionActiva(activa);
+      } catch (err) {
+        console.error('[MultiChat] loadConversaciones failed:', err);
+      }
+    }
+
+    async function crearNuevaConversacion() {
+      if (!chatWidget) return;
+      chatWidget.newConversation();
+      marcaConversacionActiva(null);
+      // Refrescar la lista para que aparezca la nueva (se crea al enviar el primer mensaje)
+      const ul = $chat('chat-conversaciones-items');
+      ul.innerHTML = '';
+      $chat('chat-conversaciones-vacio').hidden = false;
+    }
+
+    // Inicializar multi-chat cuando el widget esté listo
+    ensureChatPanel().then(() => {
+      loadConversaciones();
+
+      // Botón: nueva conversación
+      const btnNueva = $chat('chat-nueva-conversacion');
+      if (btnNueva) {
+        btnNueva.addEventListener('click', crearNuevaConversacion);
+      }
+
+      // Botón: cerrar lista (móvil)
+      const btnCerrar = $chat('chat-lista-cerrar');
+      if (btnCerrar) {
+        btnCerrar.addEventListener('click', () => {
+          const lista = $chat('chat-conversaciones-lista');
+          if (lista) lista.classList.add('hidden');
+        });
+      }
+
+      // Switch: voz de lectura (control de pago por locución)
+      const btnVoz = $chat('chat-voz-switch');
+      if (btnVoz) {
+        const pista = btnVoz.querySelector('[data-switch-pista]');
+        const boton = btnVoz.querySelector('[data-switch-boton]');
+        const texto = btnVoz.querySelector('[data-switch-texto]');
+        function aplicarVoz(on) {
+          vozHabilitada = on;
+          // Propaga el estado al widget de chat (si ya está montado).
+          if (chatWidget && typeof chatWidget.setTtsAuto === 'function') chatWidget.setTtsAuto(on);
+          if (on) {
+            pista.classList.remove('bg-slate-200');
+            pista.classList.add('bg-brand-600');
+            boton.classList.remove('translate-x-0.5');
+            boton.classList.add('translate-x-4');
+            btnVoz.setAttribute('aria-checked', 'true');
+            texto.textContent = 'Voz de lectura · activada';
+          } else {
+            pista.classList.remove('bg-brand-600');
+            pista.classList.add('bg-slate-200');
+            boton.classList.remove('translate-x-4');
+            boton.classList.add('translate-x-0.5');
+            btnVoz.setAttribute('aria-checked', 'false');
+            texto.textContent = 'Voz de lectura';
+          }
+        }
+        btnVoz.addEventListener('click', () => aplicarVoz(!vozHabilitada));
+        // Estado inicial: apagada
+        aplicarVoz(false);
+      }
+
+      // Volver a cargar conversaciones cuando se recupere el balance (sesión activa)
+      document.addEventListener('wallet:balance-updated', () => {
+        loadConversaciones();
+      });
+    });
 
     // ---- Contexto del informe para el chat ----
     // El módulo del analizador avisa (evento 'cv-ats:informe') cuando hay un

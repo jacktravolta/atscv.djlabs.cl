@@ -66,6 +66,20 @@ Cuando el informe aparece, la sección de adjuntos se pliega (0fr) para
 dejarle el lugar al informe. El botón **Ocultar / Mostrar adjuntos** está
 siempre a mano y nada se pierde: el texto y los archivos siguen cargados.
 
+## El chat: varias conversaciones y voz de lectura
+
+- **Varias conversaciones**: la barra lateral lista tus conversaciones con su
+  última actividad, "Nueva conversación" abre un hilo limpio y cada hilo
+  conserva su propio historial. Cambiar de hilo no borra nada.
+- **Voz de lectura**: el switch "Voz de lectura" de la cabecera del chat hace
+  que cada respuesta se lea sola; el ícono de escucha de cualquier mensaje
+  (también de mensajes antigos) la lee cuando quieras.
+- **La locución es una operación pagada**: se cobran los créditos de la tarifa
+  vigente antes de leer (base + tokens) y el saldo se actualiza al momento. Con
+  el switch apagado solo se cobra cuando pides escuchar un mensaje.
+- El audio lo reproduce el navegador (Web Speech API), no el servidor: por eso
+  solo funciona en `localhost` o en un sitio servido con HTTPS.
+
 ## Sistema visual (tokens, tipografías y build)
 
 - **Color de acento**: lo declara el markup (`data-skin="indigo"` en
