@@ -1,7 +1,7 @@
     (function () {
       if (!('IntersectionObserver' in window) ||
           window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-      ['como-funciona', 'que-ofrece'].forEach(function (id) {
+      ['como-funciona', 'que-ofrece', 'revision-ats'].forEach(function (id) {
         var section = document.getElementById(id);
         if (!section) return;
         var items = section.querySelectorAll('[data-reveal]');
