@@ -1516,28 +1516,7 @@ export function mountChat(container, options = {}) {
       // Skip POR BURBUJA: si marcó "no deseo" para este texto, cobra directo.
       const skipConfirm = confirmSkipHas('aj:no-confirm-tts', clean);
       if (skipConfirm) {
-        disableTtsButtons();
-        try {
-          const chargedDirect = await ttsCharge(clean, 'tts_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8));
-          if (chargedDirect && chargedDirect.success) {
-            if (typeof chargedDirect.new_balance === 'number') {
-              state.balance = chargedDirect.new_balance;
-              balanceBadge.textContent = `Saldo restante: ${chargedDirect.new_balance} crédito${chargedDirect.new_balance === 1 ? '' : 's'}`;
-              balanceBadge.classList.remove('hidden');
-              if (typeof options.onBalanceChange === 'function') options.onBalanceChange(chargedDirect.new_balance);
-            }
-            ttsCooldownUntil = Date.now() + 10000;
-            speakText(clean);
-          } else {
-            hideStopButton();
-            enableTtsButtons();
-            showErrorOverlay((chargedDirect && chargedDirect.error) || 'No se pudo autorizar la locución.');
-          }
-        } catch (err) {
-          hideStopButton();
-          enableTtsButtons();
-          showErrorOverlay('Error al autorizar: ' + err.message);
-        }
+        await ttsChargeAndSpeak(clean);
         return;
       }
       await startTtsFlow(clean, isFragment);
@@ -1828,6 +1807,86 @@ export function mountChat(container, options = {}) {
     if (b) b.remove();
   }
 
+  // ---- Gate de audio del navegador -------------------------------------------
+  // Chrome (y Edge) no dejan sonar la Web Speech API si la página nunca recibió
+  // una interacción real del usuario (política de autoplay): la locución falla
+  // con 'not-allowed' y no se oye nada. Un switch que quedó "activado" en
+  // localStorage de una sesión anterior reproduce ese caso: la página cree que
+  // puede hablar y el navegador no la deja.
+  // Regla del producto: NUNCA cobramos por una locución que no se va a oír.
+  function audioBlockedByBrowser() {
+    const ua = navigator.userActivation;
+    if (!ua || typeof ua.hasBeenActive !== 'boolean') return false;
+    return ua.hasBeenActive === false;
+  }
+
+  // Qué hacer cuando el usuario desbloquea el audio con un clic: hablar lo que
+  // ya se cobró, o cobrar y hablar si todavía no se había cobrado.
+  let pendingVoiceAction = null;
+
+  function showVoiceUnlockNotice(charged) {
+    const previous = document.getElementById('tts-unlock-note');
+    if (previous) previous.remove();
+    const box = el('div', {
+      id: 'tts-unlock-note',
+      class: 'fixed bottom-4 left-1/2 z-50 flex w-[min(92vw,30rem)] -translate-x-1/2 items-start gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 shadow-lg'
+    });
+    box.append(el('p', { class: 'flex-1 leading-relaxed' }, [
+      charged
+        ? 'Tu navegador bloqueó el audio: necesita un clic en la página para dejar sonar la voz. Tus créditos ya están descontados, así que al activarla escucharás el mensaje sin volver a pagar.'
+        : 'Tu navegador bloqueó el audio: necesita un clic en la página para dejar sonar la voz. Al activarla se cobrará la locución.'
+    ]));
+    const btn = el('button', {
+      type: 'button',
+      class: 'shrink-0 rounded-lg bg-brand-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-brand-700'
+    }, ['Activar voz']);
+    btn.onclick = () => {
+      box.remove();
+      const action = pendingVoiceAction;
+      pendingVoiceAction = null;
+      if (typeof action === 'function') action();
+    };
+    box.append(btn);
+    document.body.append(box);
+    // Un minuto de ventana: el usuario puede leerlo con calma y hacer clic.
+    setTimeout(() => { if (box.isConnected) box.remove(); }, 60000);
+  }
+
+  // Cobro + locución en un solo camino. Si el navegador va a bloquear el
+  // audio, NO se cobra: se explica con calma y se reintenta en el clic que
+  // desbloquea.
+  async function ttsChargeAndSpeak(text) {
+    if (audioBlockedByBrowser()) {
+      pendingVoiceAction = () => ttsChargeAndSpeak(text);
+      showVoiceUnlockNotice(false);
+      return false;
+    }
+    disableTtsButtons();
+    try {
+      const charged = await ttsCharge(text, 'tts_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8));
+      if (charged && charged.success) {
+        if (typeof charged.new_balance === 'number') {
+          state.balance = charged.new_balance;
+          balanceBadge.textContent = `Saldo restante: ${charged.new_balance} crédito${charged.new_balance === 1 ? '' : 's'}`;
+          balanceBadge.classList.remove('hidden');
+          if (typeof options.onBalanceChange === 'function') options.onBalanceChange(charged.new_balance);
+        }
+        ttsCooldownUntil = Date.now() + 10000;
+        speakText(text);
+        return true;
+      }
+      hideStopButton();
+      enableTtsButtons();
+      showErrorOverlay((charged && charged.error) || 'No se pudo autorizar la locución.');
+      return false;
+    } catch (err) {
+      hideStopButton();
+      enableTtsButtons();
+      showErrorOverlay('Error al autorizar: ' + ((err && err.message) || 'la locución no pudo procesarse.'));
+      return false;
+    }
+  }
+
   function speakText(text) {
     showStopButton();
     const voice = pickBestVoice();
@@ -1840,11 +1899,21 @@ export function mountChat(container, options = {}) {
       utter.rate = 1;
       utter.pitch = 1;
       utter.volume = 1;
-      if (i === chunks.length - 1) {
-        // El ÚLTIMO chunk re-habilita SIEMPRE (fin, error o interrupción).
-        utter.onend = () => { enableTtsButtons(); hideStopButton(); };
-        utter.onerror = () => { enableTtsButtons(); hideStopButton(); };
-      }
+      // Cada chunk mira su propio error: el bloqueo del navegador se reporta
+      // en el primero, no en el último.
+      utter.onend = () => {
+        if (i === chunks.length - 1) { enableTtsButtons(); hideStopButton(); }
+      };
+      utter.onerror = (ev) => {
+        const code = (ev && ev.error) || 'error';
+        if (code === 'not-allowed') {
+          // El navegador bloqueó el audio. La locución ya se cobró, así que se
+          // ofrece escucharla sin volver a pagar.
+          pendingVoiceAction = () => speakText(text);
+          showVoiceUnlockNotice(true);
+        }
+        if (i === chunks.length - 1) { enableTtsButtons(); hideStopButton(); }
+      };
       // speechSynthesis encola automáticamente: suenan en orden.
       speechSynthesis.speak(utter);
     });
@@ -1927,30 +1996,7 @@ export function mountChat(container, options = {}) {
     backBtn.onclick = () => overlay.remove();
     okBtn.onclick = async () => {
       overlay.remove();
-      disableTtsButtons();
-      try {
-        const charged = await ttsCharge(text, 'tts_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8));
-        if (charged && charged.success) {
-          if (typeof charged.new_balance === 'number') {
-            state.balance = charged.new_balance;
-            balanceBadge.textContent = `Saldo restante: ${charged.new_balance} crédito${charged.new_balance === 1 ? '' : 's'}`;
-            balanceBadge.classList.remove('hidden');
-            if (typeof options.onBalanceChange === 'function') options.onBalanceChange(charged.new_balance);
-          }
-          ttsCooldownUntil = Date.now() + 10000;
-          speakText(text);
-        } else {
-          // Cobro no autorizado (p.ej. 402): re-habilitar para que el
-          // usuario pueda reintentar tras recargar.
-          hideStopButton();
-          enableTtsButtons();
-          showErrorOverlay(charged.error || 'No se pudo autorizar la locución.');
-        }
-      } catch (err) {
-        hideStopButton();
-        enableTtsButtons();
-        showErrorOverlay('Error al autorizar: ' + err.message);
-      }
+      await ttsChargeAndSpeak(text);
     };
     ttsQuote(text).then(q => {
       const p = q && q.success && q.pricing ? q.pricing : null;
@@ -2320,25 +2366,7 @@ export function mountChat(container, options = {}) {
         const textoLocucion = String(data.answer ?? '');
         (async () => {
           try {
-            const charged = await ttsCharge(
-              textoLocucion,
-              'tts_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8)
-            );
-            if (charged && charged.success) {
-              if (typeof charged.new_balance === 'number') {
-                state.balance = charged.new_balance;
-                balanceBadge.textContent = `Saldo restante: ${charged.new_balance} crédito${charged.new_balance === 1 ? '' : 's'}`;
-                balanceBadge.classList.remove('hidden');
-                if (typeof options.onBalanceChange === 'function') options.onBalanceChange(charged.new_balance);
-              }
-              speakText(textoLocucion);
-            } else {
-              // Cobro no autorizado (p.ej. 402): no se lee y se re-habilita
-              // para que el usuario pueda reintentar tras recargar.
-              hideStopButton();
-              enableTtsButtons();
-              showErrorOverlay((charged && charged.error) || 'No se pudo autorizar la locución.');
-            }
+            await ttsChargeAndSpeak(textoLocucion);
           } catch (err) {
             hideStopButton();
             enableTtsButtons();
