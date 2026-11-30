@@ -14,6 +14,11 @@ tailwind.build.config.js
 node_modules/
 .git/
 
+# Estado local de wrangler (bases de miniflare, caché) y lockfile: son
+# herramientas, no contenido del sitio.
+.wrangler/
+package-lock.json
+
 # La configuración de despliegue no es un asset del sitio.
 wrangler.jsonc
 worker.js
