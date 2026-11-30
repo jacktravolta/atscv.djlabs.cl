@@ -9,6 +9,11 @@ package.json
 tailwind.build.config.js
 .htaccess
 
+# El build de Cloudflare instala las dependencias en el checkout: ni las
+# dependencias ni el historial del repo son assets del sitio.
+node_modules/
+.git/
+
 # Los fixtures HTML sí se publican: el arnés los descarga desde el dominio
 # para el modo URL. Solo se excluyen sus PDF (el arnés usa la copia local).
 
