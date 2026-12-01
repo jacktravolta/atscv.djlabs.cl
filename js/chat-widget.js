@@ -21,8 +21,9 @@
 import { apiUrl } from './api-base.js';
 import { avatarNode, botAvatarNode } from './avatar.js';
 import { playChime, soundsEnabled } from './sounds.js?v=2';
-import { typewrite } from './chat-typewriter.js?v=3';
+import { typewrite } from './chat-typewriter.js?v=4';
 import { aplicarEnfasis, animarBloques, inyectarEstilos } from './chat-emphasis.js?v=1';
+import { speakableText } from './speech-numbers.js?v=1';
 
 /**
  * @param {string} tag
@@ -406,8 +407,8 @@ function defaultMessageFor(status) {
  * Mount the chat widget inside a container element.
  *
  * @param {HTMLElement} container
- * @param {{ title?: string, placeholder?: string, welcomeMessage?: string, conversationId?: string|null, apiBase?: string, extraBody?: object, showPromptDebug?: boolean, onBalanceChange?: (balance: number) => void, onError?: (info: { status: number, code: string, message: string }) => void, getUser?: () => ({ name?: string, id?: string, email?: string, avatar?: string|null }|null) }} options
- * @returns {{ conversationId: string|null, setConversationId: (id: string|null) => void, addMessage: (role: string, text: string, meta?: { sourceIds?: string[] }, opts?: { instant?: boolean }) => HTMLElement, attachmentHost: HTMLElement, sendQuestion: (question: string) => Promise<void>, destroy: () => void }}
+ * @param {{ title?: string, placeholder?: string, welcomeMessage?: string, conversationId?: string|null, apiBase?: string, extraBody?: object, showPromptDebug?: boolean, onBalanceChange?: (balance: number) => void, onError?: (info: { status: number, code: string, message: string }) => void, onConversationChange?: (conversationId: string|null) => void, getUser?: () => ({ name?: string, id?: string, email?: string, avatar?: string|null }|null) }} options
+ * @returns {{ conversationId: string|null, setConversationId: (id: string|null) => void, addMessage: (role: string, text: string, meta?: { sourceIds?: string[] }, opts?: { instant?: boolean }) => HTMLElement, attachmentHost: HTMLElement, sendQuestion: (question: string) => Promise<void>, loadConversation: (id: string) => Promise<void>, newConversation: () => void, destroy: () => void }}
  */
 export function mountChat(container, options = {}) {
   if (!container) {
@@ -443,6 +444,11 @@ export function mountChat(container, options = {}) {
       if (id) { sessionStorage.setItem(CONV_STORAGE_KEY, id); }
       else { sessionStorage.removeItem(CONV_STORAGE_KEY); }
     } catch (_) { /* no crítico */ }
+    try {
+      if (typeof options.onConversationChange === 'function') {
+        options.onConversationChange(id || null);
+      }
+    } catch (_) { /* no crítico */ }
   }
 
   const state = {
@@ -452,6 +458,7 @@ export function mountChat(container, options = {}) {
     bubbleMinSentences: 3,
     botAvatar: null,
     ttsVoice: '',
+    ttsAuto: !!options.ttsAuto,
     balance: null,
   };
 
@@ -1447,11 +1454,12 @@ export function mountChat(container, options = {}) {
       list.scrollTop = list.scrollHeight;
     }
 
-    // Sin acciones (burbuja corta): nada que atar.
-    if (!showActions) return row;
+    // Sin acciones (burbuja corta): se omiten editar/eliminar, pero el botón
+    // de Escuchar se ata igual (siempre disponible, sin umbral de frases: el
+    // corte por longitud nunca puede dejar un botón visible y muerto).
 
     // — Editar: bot abre el modal del editor (descarga TXT/DOCX/PDF 1 crédito); user edita inline —
-    editBtn.addEventListener('click', (e) => {
+    if (editBtn) editBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       if (role === 'assistant' || role === 'bot') {
         // chat-editor.js es un script clásico (IIFE -> window.ChatEditor):
@@ -1509,28 +1517,7 @@ export function mountChat(container, options = {}) {
       // Skip POR BURBUJA: si marcó "no deseo" para este texto, cobra directo.
       const skipConfirm = confirmSkipHas('aj:no-confirm-tts', clean);
       if (skipConfirm) {
-        disableTtsButtons();
-        try {
-          const chargedDirect = await ttsCharge(clean, 'tts_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8));
-          if (chargedDirect && chargedDirect.success) {
-            if (typeof chargedDirect.new_balance === 'number') {
-              state.balance = chargedDirect.new_balance;
-              balanceBadge.textContent = `Saldo restante: ${chargedDirect.new_balance} crédito${chargedDirect.new_balance === 1 ? '' : 's'}`;
-              balanceBadge.classList.remove('hidden');
-              if (typeof options.onBalanceChange === 'function') options.onBalanceChange(chargedDirect.new_balance);
-            }
-            ttsCooldownUntil = Date.now() + 10000;
-            speakText(clean);
-          } else {
-            hideStopButton();
-            enableTtsButtons();
-            showErrorOverlay((chargedDirect && chargedDirect.error) || 'No se pudo autorizar la locución.');
-          }
-        } catch (err) {
-          hideStopButton();
-          enableTtsButtons();
-          showErrorOverlay('Error al autorizar: ' + err.message);
-        }
+        await ttsChargeAndSpeak(clean);
         return;
       }
       await startTtsFlow(clean, isFragment);
@@ -1538,7 +1525,7 @@ export function mountChat(container, options = {}) {
 
     // — Eliminar: SIEMPRE pide confirmación por modal (rojo, no recuperable,
     // link a privacidad). Sin modal no se borra nada. —
-    deleteBtn.addEventListener('click', (e) => {
+    if (deleteBtn) deleteBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       confirmDangerModal({
         title: '¿Eliminar este mensaje?',
@@ -1681,6 +1668,27 @@ export function mountChat(container, options = {}) {
     return text.replace(/\*\*/g, '').replace(/`/g, '').trim();
   }
 
+  // ---- El texto que va a la voz ---------------------------------------------
+  // La respuesta del modelo llega con markdown (negritas, títulos, viñetas,
+  // código) y con cifras. La pantalla quiere el markdown; la voz quiere
+  // palabras: "asterisco Modelado predictivo asterisco" se oye como ruido, y
+  // "$15.000.000" se lee dígito a dígito.
+  // Aquí se quita el ruido de sintaxis y se convierten las cifras en palabras
+  // (mismo módulo que los fronts hermanos: ley-datos / laboral). El texto que
+  // se COBRA en /tts no se toca: la voz no altera el registro de la locución.
+  function speechText(text) {
+    const plain = stripMarkdownSyntax(String(text ?? ''))
+      .replace(/^[ \t]*[•\-*+][ \t]+/gm, '')      // viñetas
+      .replace(/^[ \t]*\d{1,2}[.)][ \t]+/gm, '')   // numeración de lista
+      .replace(/^[ \t]*>[ \t]?/gm, '')             // citas
+      .replace(/\*/g, '')                          // negritas/cursivas sueltas
+      .replace(/_/g, '')                           // guiones bajos
+      .replace(/```/g, '')
+      .replace(/[ \t]+/g, ' ')                     // espacios repetidos
+      .trim();
+    return speakableText(plain);
+  }
+
   // ---- Voz de lectura: selector por usuario (cabecera del panel) ----
   // La API de voces no informa género, así que se reconoce por nombre y solo
   // se etiqueta cuando se reconoce. Lista corta y curada: español (1 hombre
@@ -1821,10 +1829,94 @@ export function mountChat(container, options = {}) {
     if (b) b.remove();
   }
 
+  // ---- Gate de audio del navegador -------------------------------------------
+  // Chrome (y Edge) no dejan sonar la Web Speech API si la página nunca recibió
+  // una interacción real del usuario (política de autoplay): la locución falla
+  // con 'not-allowed' y no se oye nada. Un switch que quedó "activado" en
+  // localStorage de una sesión anterior reproduce ese caso: la página cree que
+  // puede hablar y el navegador no la deja.
+  // Regla del producto: NUNCA cobramos por una locución que no se va a oír.
+  function audioBlockedByBrowser() {
+    const ua = navigator.userActivation;
+    if (!ua || typeof ua.hasBeenActive !== 'boolean') return false;
+    return ua.hasBeenActive === false;
+  }
+
+  // Qué hacer cuando el usuario desbloquea el audio con un clic: hablar lo que
+  // ya se cobró, o cobrar y hablar si todavía no se había cobrado.
+  let pendingVoiceAction = null;
+
+  function showVoiceUnlockNotice(charged) {
+    const previous = document.getElementById('tts-unlock-note');
+    if (previous) previous.remove();
+    const box = el('div', {
+      id: 'tts-unlock-note',
+      class: 'fixed bottom-4 left-1/2 z-50 flex w-[min(92vw,30rem)] -translate-x-1/2 items-start gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 shadow-lg'
+    });
+    box.append(el('p', { class: 'flex-1 leading-relaxed' }, [
+      charged
+        ? 'Tu navegador bloqueó el audio: necesita un clic en la página para dejar sonar la voz. Tus créditos ya están descontados, así que al activarla escucharás el mensaje sin volver a pagar.'
+        : 'Tu navegador bloqueó el audio: necesita un clic en la página para dejar sonar la voz. Al activarla se cobrará la locución.'
+    ]));
+    const btn = el('button', {
+      type: 'button',
+      class: 'shrink-0 rounded-lg bg-brand-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-brand-700'
+    }, ['Activar voz']);
+    btn.onclick = () => {
+      box.remove();
+      const action = pendingVoiceAction;
+      pendingVoiceAction = null;
+      if (typeof action === 'function') action();
+    };
+    box.append(btn);
+    document.body.append(box);
+    // Un minuto de ventana: el usuario puede leerlo con calma y hacer clic.
+    setTimeout(() => { if (box.isConnected) box.remove(); }, 60000);
+  }
+
+  // Cobro + locución en un solo camino. Si el navegador va a bloquear el
+  // audio, NO se cobra: se explica con calma y se reintenta en el clic que
+  // desbloquea.
+  async function ttsChargeAndSpeak(text) {
+    if (audioBlockedByBrowser()) {
+      pendingVoiceAction = () => ttsChargeAndSpeak(text);
+      showVoiceUnlockNotice(false);
+      return false;
+    }
+    disableTtsButtons();
+    try {
+      const charged = await ttsCharge(text, 'tts_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8));
+      if (charged && charged.success) {
+        if (typeof charged.new_balance === 'number') {
+          state.balance = charged.new_balance;
+          balanceBadge.textContent = `Saldo restante: ${charged.new_balance} crédito${charged.new_balance === 1 ? '' : 's'}`;
+          balanceBadge.classList.remove('hidden');
+          if (typeof options.onBalanceChange === 'function') options.onBalanceChange(charged.new_balance);
+        }
+        ttsCooldownUntil = Date.now() + 10000;
+        speakText(text);
+        return true;
+      }
+      hideStopButton();
+      enableTtsButtons();
+      showErrorOverlay((charged && charged.error) || 'No se pudo autorizar la locución.');
+      return false;
+    } catch (err) {
+      hideStopButton();
+      enableTtsButtons();
+      showErrorOverlay('Error al autorizar: ' + ((err && err.message) || 'la locución no pudo procesarse.'));
+      return false;
+    }
+  }
+
   function speakText(text) {
     showStopButton();
     const voice = pickBestVoice();
-    const chunks = splitForSpeech(text, 200);
+    // La voz lee PALABRAS: sin markdown ("asterisco") y con las cifras en
+    // palabras ("quince millones de pesos"). El texto de la pantalla y el que
+    // se cobra siguen intactos.
+    const spoken = speechText(text);
+    const chunks = splitForSpeech(spoken, 200);
     speechSynthesis.cancel();
     chunks.forEach((chunk, i) => {
       const utter = new SpeechSynthesisUtterance(chunk);
@@ -1833,11 +1925,21 @@ export function mountChat(container, options = {}) {
       utter.rate = 1;
       utter.pitch = 1;
       utter.volume = 1;
-      if (i === chunks.length - 1) {
-        // El ÚLTIMO chunk re-habilita SIEMPRE (fin, error o interrupción).
-        utter.onend = () => { enableTtsButtons(); hideStopButton(); };
-        utter.onerror = () => { enableTtsButtons(); hideStopButton(); };
-      }
+      // Cada chunk mira su propio error: el bloqueo del navegador se reporta
+      // en el primero, no en el último.
+      utter.onend = () => {
+        if (i === chunks.length - 1) { enableTtsButtons(); hideStopButton(); }
+      };
+      utter.onerror = (ev) => {
+        const code = (ev && ev.error) || 'error';
+        if (code === 'not-allowed') {
+          // El navegador bloqueó el audio. La locución ya se cobró, así que se
+          // ofrece escucharla sin volver a pagar.
+          pendingVoiceAction = () => speakText(text);
+          showVoiceUnlockNotice(true);
+        }
+        if (i === chunks.length - 1) { enableTtsButtons(); hideStopButton(); }
+      };
       // speechSynthesis encola automáticamente: suenan en orden.
       speechSynthesis.speak(utter);
     });
@@ -1920,30 +2022,7 @@ export function mountChat(container, options = {}) {
     backBtn.onclick = () => overlay.remove();
     okBtn.onclick = async () => {
       overlay.remove();
-      disableTtsButtons();
-      try {
-        const charged = await ttsCharge(text, 'tts_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8));
-        if (charged && charged.success) {
-          if (typeof charged.new_balance === 'number') {
-            state.balance = charged.new_balance;
-            balanceBadge.textContent = `Saldo restante: ${charged.new_balance} crédito${charged.new_balance === 1 ? '' : 's'}`;
-            balanceBadge.classList.remove('hidden');
-            if (typeof options.onBalanceChange === 'function') options.onBalanceChange(charged.new_balance);
-          }
-          ttsCooldownUntil = Date.now() + 10000;
-          speakText(text);
-        } else {
-          // Cobro no autorizado (p.ej. 402): re-habilitar para que el
-          // usuario pueda reintentar tras recargar.
-          hideStopButton();
-          enableTtsButtons();
-          showErrorOverlay(charged.error || 'No se pudo autorizar la locución.');
-        }
-      } catch (err) {
-        hideStopButton();
-        enableTtsButtons();
-        showErrorOverlay('Error al autorizar: ' + err.message);
-      }
+      await ttsChargeAndSpeak(text);
     };
     ttsQuote(text).then(q => {
       const p = q && q.success && q.pricing ? q.pricing : null;
@@ -2305,6 +2384,22 @@ export function mountChat(container, options = {}) {
         sourceIds: ragSourceIds,
         informeHtml: typeof data.informe_html === 'string' ? data.informe_html : '',
       });
+      // Auto-lectura de voz cuando el switch de voz está activado (control de pago por locución).
+      // La locución es una operación pagada: se cobra antes de leer, con la
+      // misma lógica del botón manual "Escuchar". El flujo no bloquea el chat:
+      // se dispara en segundo plano y cualquier error se muestra sin culpar.
+      if (state.ttsAuto && window.speechSynthesis) {
+        const textoLocucion = String(data.answer ?? '');
+        (async () => {
+          try {
+            await ttsChargeAndSpeak(textoLocucion);
+          } catch (err) {
+            hideStopButton();
+            enableTtsButtons();
+            showErrorOverlay('Error al autorizar: ' + ((err && err.message) || 'la locución no pudo procesarse.'));
+          }
+        })();
+      }
       renderSources(data.sources);
       renderMonitoring(data.monitoring);
 
@@ -2406,6 +2501,60 @@ export function mountChat(container, options = {}) {
     }
   }
 
+  /** Elimina todos los mensajes renderizados y resetea el estado del chat. */
+  function clearChat() {
+    list.replaceChildren();
+    state.conversationId = null;
+    storeConversationId(null);
+  }
+
+  /**
+   * Carga los mensajes de una conversación existente y los pinta en el chat.
+   * @param {string} id
+   */
+  async function loadConversation(id) {
+    if (!id) return;
+    clearChat();
+    state.conversationId = id;
+    storeConversationId(id);
+    try {
+      // El endpoint resuelve el heart por query param (HeartResolver usa
+      // $request->query('heart')): sin él busca en el heart 'default' y el
+      // historial de atscv no carga.
+      const heart = options.extraBody && options.extraBody.heart ? options.extraBody.heart : '';
+      const qs = heart ? `?heart=${encodeURIComponent(heart)}` : '';
+      const res = await fetch(apiUrl(`/conversations/${encodeURIComponent(id)}/messages${qs}`), {
+        headers: authHeaders(),
+        credentials: 'include',
+      });
+      if (!res.ok) {
+        addMessage('assistant', 'No se pudo cargar el historial de esta conversación.', undefined, { instant: true });
+        return;
+      }
+      const data = await res.json();
+      const messages = data && data.data && Array.isArray(data.data.messages) ? data.data.messages : [];
+      for (const m of messages) {
+        addMessage(m.role, m.content, undefined, { instant: true });
+      }
+      if (messages.length > 0 && nearBottom()) {
+        list.scrollTop = list.scrollHeight;
+      }
+    } catch (err) {
+      console.error('[ChatWidget] loadConversation failed:', err);
+      addMessage('assistant', 'No se pudo cargar el historial de esta conversación.', undefined, { instant: true });
+    }
+  }
+
+  /** Limpia el chat y empieza una conversación nueva (sin conversationId). */
+  function newConversation() {
+    clearChat();
+    addMessage(
+      'assistant',
+      options.welcomeMessage
+        || 'Hola, soy tu asistente. Pregúntame lo que necesites: respondo con base en la información disponible y te aviso cuando algo falte.'
+    );
+  }
+
   return {
     get conversationId() {
       return state.conversationId;
@@ -2419,6 +2568,16 @@ export function mountChat(container, options = {}) {
     addMessage: (role, text, meta, opts) => addMessage(role, text, meta, opts),
     attachmentHost,
     sendQuestion,
+    loadConversation,
+    newConversation,
+    // Auto-lectura de voz: el host (switch de la UI) puede activarla o
+    // desactivarla en runtime, sin volver a montar el widget.
+    setTtsAuto(on) {
+      state.ttsAuto = !!on;
+    },
+    get ttsAuto() {
+      return state.ttsAuto;
+    },
     destroy() {
       container.replaceChildren();
     },

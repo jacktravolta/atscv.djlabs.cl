@@ -9,6 +9,20 @@ package.json
 tailwind.build.config.js
 .htaccess
 
+# El build de Cloudflare instala las dependencias en el checkout: ni las
+# dependencias ni el historial del repo son assets del sitio.
+node_modules/
+.git/
+
+# Estado local de wrangler (bases de miniflare, caché) y lockfile: son
+# herramientas, no contenido del sitio.
+.wrangler/
+package-lock.json
+
+# La configuración de despliegue no es un asset del sitio.
+wrangler.jsonc
+worker.js
+
 # Los fixtures HTML sí se publican: el arnés los descarga desde el dominio
 # para el modo URL. Solo se excluyen sus PDF (el arnés usa la copia local).
 
