@@ -21,8 +21,9 @@
 import { apiUrl } from './api-base.js';
 import { avatarNode, botAvatarNode } from './avatar.js';
 import { playChime, soundsEnabled } from './sounds.js?v=2';
-import { typewrite } from './chat-typewriter.js?v=3';
+import { typewrite } from './chat-typewriter.js?v=4';
 import { aplicarEnfasis, animarBloques, inyectarEstilos } from './chat-emphasis.js?v=1';
+import { speakableText } from './speech-numbers.js?v=1';
 
 /**
  * @param {string} tag
@@ -1667,6 +1668,27 @@ export function mountChat(container, options = {}) {
     return text.replace(/\*\*/g, '').replace(/`/g, '').trim();
   }
 
+  // ---- El texto que va a la voz ---------------------------------------------
+  // La respuesta del modelo llega con markdown (negritas, títulos, viñetas,
+  // código) y con cifras. La pantalla quiere el markdown; la voz quiere
+  // palabras: "asterisco Modelado predictivo asterisco" se oye como ruido, y
+  // "$15.000.000" se lee dígito a dígito.
+  // Aquí se quita el ruido de sintaxis y se convierten las cifras en palabras
+  // (mismo módulo que los fronts hermanos: ley-datos / laboral). El texto que
+  // se COBRA en /tts no se toca: la voz no altera el registro de la locución.
+  function speechText(text) {
+    const plain = stripMarkdownSyntax(String(text ?? ''))
+      .replace(/^[ \t]*[•\-*+][ \t]+/gm, '')      // viñetas
+      .replace(/^[ \t]*\d{1,2}[.)][ \t]+/gm, '')   // numeración de lista
+      .replace(/^[ \t]*>[ \t]?/gm, '')             // citas
+      .replace(/\*/g, '')                          // negritas/cursivas sueltas
+      .replace(/_/g, '')                           // guiones bajos
+      .replace(/```/g, '')
+      .replace(/[ \t]+/g, ' ')                     // espacios repetidos
+      .trim();
+    return speakableText(plain);
+  }
+
   // ---- Voz de lectura: selector por usuario (cabecera del panel) ----
   // La API de voces no informa género, así que se reconoce por nombre y solo
   // se etiqueta cuando se reconoce. Lista corta y curada: español (1 hombre
@@ -1890,7 +1912,11 @@ export function mountChat(container, options = {}) {
   function speakText(text) {
     showStopButton();
     const voice = pickBestVoice();
-    const chunks = splitForSpeech(text, 200);
+    // La voz lee PALABRAS: sin markdown ("asterisco") y con las cifras en
+    // palabras ("quince millones de pesos"). El texto de la pantalla y el que
+    // se cobra siguen intactos.
+    const spoken = speechText(text);
+    const chunks = splitForSpeech(spoken, 200);
     speechSynthesis.cancel();
     chunks.forEach((chunk, i) => {
       const utter = new SpeechSynthesisUtterance(chunk);

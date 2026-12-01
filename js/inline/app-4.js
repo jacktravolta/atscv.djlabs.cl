@@ -697,7 +697,7 @@
 
     function ensureChatPanel() {
       if (!chatWidgetPromise) {
-        chatWidgetPromise = import('../chat-widget.js?v=15')
+        chatWidgetPromise = import('../chat-widget.js?v=16')
           .then((m) => m.mountChat(document.getElementById('chat-panel'), {
             title: 'CV ATS Match',
             placeholder: 'Pregúntame sobre el informe…',

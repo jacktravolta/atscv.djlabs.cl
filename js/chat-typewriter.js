@@ -87,6 +87,11 @@ const STREAM_POLL_MS = 40;
 export function typewrite(el, text, opts = {}) {
   const scroller = opts.scroller || null;
   const followThreshold = typeof opts.followThreshold === 'number' ? opts.followThreshold : 90;
+  // The reveal ALWAYS travels down with the text (the reader must not lose
+  // the reply while it is being written). Callers that prefer the old
+  // "follow only when near the bottom" rule pass followAlways: false.
+  const followAlways = opts.followAlways !== false;
+  let userScrolledUp = false;
   const reducedMotion = typeof window !== 'undefined'
     && typeof window.matchMedia === 'function'
     && window.matchMedia(REDUCED_MOTION_QUERY).matches;
@@ -125,14 +130,30 @@ export function typewrite(el, text, opts = {}) {
     return pause > 0 ? pause * rand(0.8, 1.2) : 0;
   }
 
-  // Follow the reveal only while the user is near the bottom: scrolling up
-  // pauses auto-scroll, and returning near the bottom resumes it (re-checked
-  // on every tick, so no explicit "resume" event is needed).
+  // Follow the reveal. The chat must ALWAYS travel with the text: a bubble
+  // that grows while the viewport stays still loses the reader (the reply
+  // goes out of sight while it is being written).
+  //
+  // Two details make the difference:
+  //   - The list uses `scroll-smooth`, so assigning scrollTop on every tick
+  //     RESTARTS the smooth animation and the view barely moves. The jump is
+  //     forced to be instant during the reveal.
+  //   - If the reader scrolls up on purpose (to re-read or to load older
+  //     messages), the follow stops: the reader always wins.
   function followScroll() {
-    if (!scroller) return;
+    if (!scroller || userScrolledUp) return;
     const fromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-    if (fromBottom <= followThreshold) {
-      scroller.scrollTop = scroller.scrollHeight;
+    if (!followAlways && fromBottom > followThreshold) return;
+    const previousBehavior = scroller.style.scrollBehavior;
+    scroller.style.scrollBehavior = 'auto';
+    scroller.scrollTop = scroller.scrollHeight;
+    scroller.style.scrollBehavior = previousBehavior;
+  }
+
+  // A deliberate scroll up during the reveal stops the follow.
+  function onReaderScroll(event) {
+    if (event && typeof event.deltaY === 'number' && event.deltaY < 0) {
+      userScrolledUp = true;
     }
   }
 
@@ -157,6 +178,7 @@ export function typewrite(el, text, opts = {}) {
   function complete() {
     if (finished) return;
     stopTimer();
+    if (scroller) scroller.removeEventListener('wheel', onReaderScroll);
     revealed = full.length;
     render(full);
     finished = true;
@@ -242,6 +264,11 @@ export function typewrite(el, text, opts = {}) {
       complete();
       return;
     }
+    // The reader's own scroll up (re-read / load older messages) stops the
+    // follow for this message.
+    if (scroller) {
+      scroller.addEventListener('wheel', onReaderScroll, { passive: true });
+    }
     // Reveal the first chunk synchronously so the bubble never flashes empty.
     // But addMessage builds the row and returns it BEFORE the caller appends
     // it: the first tick would see el.isConnected === false and kill the
@@ -262,6 +289,7 @@ export function typewrite(el, text, opts = {}) {
     complete,
     cancel() {
       stopTimer();
+      if (scroller) scroller.removeEventListener('wheel', onReaderScroll);
       finished = true; // no onComplete: cancelled means "stop caring"
     },
     get animated() {
